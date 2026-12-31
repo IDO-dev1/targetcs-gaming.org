@@ -1,37 +1,160 @@
-name: Build Windows App
+name: Build and Release
 
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
+# Least privilege by default; only the release job can write to the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  test:
+    name: Unit tests
     runs-on: windows-latest
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: 10.0.x
 
-      - name: Restore
-        run: dotnet restore "TargetCS-Gaming.org.csproj"
+      - name: Run tests
+        run: >
+          dotnet test "tests/TargetCS-Gaming.org.Tests/TargetCS-Gaming.org.Tests.csproj"
+          --configuration Release
+          --logger "trx;LogFileName=test-results.trx"
 
-      - name: Build
-        run: dotnet build "TargetCS-Gaming.org.csproj" --configuration Release --no-restore
-
-      - name: Publish
-        run: dotnet publish "TargetCS-Gaming.org.csproj" --configuration Release --runtime win-x64 --self-contained false --output publish
-
-      - name: Upload build artifact
+      - name: Upload test results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: TargetCS-Gaming.org-win-x64
-          path: publish/
+          name: test-results
+          path: tests/TargetCS-Gaming.org.Tests/TestResults/*.trx
+          if-no-files-found: warn
+
+  format:
+    name: Code style (non-blocking)
+    runs-on: windows-latest
+    # Reports style drift without failing the build; flip to blocking once the code is formatted.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet format TargetCS-Gaming.org.csproj --verify-no-changes
+
+  build:
+    name: Build, sign and package
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Work out the version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $version = '1.0.0'
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Building version $version"
+
+      - name: Publish (self-contained single file)
+        run: >
+          dotnet publish "TargetCS-Gaming.org.csproj"
+          --configuration Release
+          --runtime win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:DebugType=None
+          -p:Version=${{ steps.version.outputs.version }}
+          --output publish
+
+      - name: Sign executable (optional)
+        shell: pwsh
+        env:
+          SIGNING_CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          if (-not $env:SIGNING_CERT_BASE64) {
+            Write-Host "No signing certificate configured; skipping signing."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_CERT_BASE64))
+          signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `
+            /f $pfx /p $env:SIGNING_CERT_PASSWORD "publish\TargetCS-Gaming.org.exe"
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
+          Remove-Item $pfx -Force
+
+      - name: Prepare checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "publish/TargetCS-Gaming.org.exe" "dist/TargetCS-Gaming.org.exe"
+
+          # The self-updater verifies this hash, so it must describe the exact file shipped.
+          $hash = (Get-FileHash "dist/TargetCS-Gaming.org.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "dist/TargetCS-Gaming.org.exe.sha256" -Value "$hash  TargetCS-Gaming.org.exe" -Encoding ascii
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          & $iscc "/DAppVersion=${{ steps.version.outputs.version }}" `
+                  "/DSourceDir=$env:GITHUB_WORKSPACE\publish" `
+                  "/O$env:GITHUB_WORKSPACE\dist" `
+                  "installer\TargetCS-Gaming.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+
+      - name: Remove intermediate files
+        shell: pwsh
+        run: |
+          # Players get one file: the setup installer. The .exe and .sha256 stay only as inputs for the manifest.
+          Get-ChildItem dist -Filter *.exe | Where-Object { $_.Name -notlike 'TargetCS-Gaming-Setup*' } | Remove-Item -Force
+          Get-ChildItem dist
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
