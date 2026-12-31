@@ -1,76 +1,60 @@
 using System.Drawing;
-using System.Net.Http;
-using System.Security.Cryptography;
-using System.Text;
+using TargetCS_Gaming.org.Helpers;
 using TargetCS_Gaming.org.Models;
 
 namespace TargetCS_Gaming.org.Services;
 
 public class ThemeManager
 {
-    private readonly HttpClient _http;
+    private const long MaxBackgroundBytes = 10 * 1024 * 1024;
 
-    private static readonly string ThemeCacheDirectory =
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TargetCS-Gaming.org",
-            "Themes");
-
-    public ThemeManager()
+    public async Task<Image?> GetThemeBackgroundAsync(ThemeManifest theme, CancellationToken cancellationToken = default)
     {
-        _http = new HttpClient
-        {
-            Timeout = TimeSpan.FromSeconds(30)
-        };
-
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("TargetCS-Gaming.org/1.0");
-    }
-
-    public async Task<Image?> GetThemeBackgroundAsync(
-        ThemeManifest theme,
-        CancellationToken cancellationToken = default)
-    {
-        if (theme == null)
+        if (theme == null || !UrlSafety.TryGetWebUrl(theme.BackgroundUrl, requireHttps: true, out _))
             return null;
 
-        if (string.IsNullOrWhiteSpace(theme.BackgroundUrl))
-            return null;
-
-        Directory.CreateDirectory(ThemeCacheDirectory);
-
-        var cacheFile = GetCacheFilePath(theme);
+        Directory.CreateDirectory(AppPaths.ThemesDirectory);
+        var cacheFile = Path.Combine(AppPaths.ThemesDirectory, ThemeCache.FileNameFor(theme.Name, theme.BackgroundUrl));
 
         if (File.Exists(cacheFile))
         {
             try
             {
-                using var stream = File.OpenRead(cacheFile);
-                return Image.FromStream(stream);
+                return LoadImage(File.ReadAllBytes(cacheFile));
             }
-            catch
+            catch (Exception ex) when (ex is ArgumentException or OutOfMemoryException or IOException)
             {
-                File.Delete(cacheFile);
+                AppLog.Warn($"Cached theme image was unreadable: {ex.Message}");
+                FileOps.TryDelete(cacheFile);
             }
         }
 
         try
         {
-            var bytes = await _http.GetByteArrayAsync(
-                theme.BackgroundUrl,
-                cancellationToken);
+            using var cts = AppHttp.CreateTimeout(TimeSpan.FromSeconds(30), cancellationToken);
+            using var response = await AppHttp.Client.GetAsync(theme.BackgroundUrl, cts.Token);
+            response.EnsureSuccessStatusCode();
 
-            await File.WriteAllBytesAsync(
-                cacheFile,
-                bytes,
-                cancellationToken);
+            var bytes = await AppHttp.ReadCappedAsync(response.Content, MaxBackgroundBytes, cts.Token);
 
-            using var stream = new MemoryStream(bytes);
-            return Image.FromStream(stream);
+            // Validate the image before it is cached.
+            var image = LoadImage(bytes);
+            await File.WriteAllBytesAsync(cacheFile, bytes, cts.Token);
+            return image;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            AppLog.Warn($"Theme background could not be loaded: {ex.Message}");
             return null;
         }
+    }
+
+    /// <summary>Copies the decoded image so the source stream can be released.</summary>
+    private static Image LoadImage(byte[] bytes)
+    {
+        using var stream = new MemoryStream(bytes);
+        using var decoded = Image.FromStream(stream);
+        return new Bitmap(decoded);
     }
 
     public Color ParseAccentColor(string value)
@@ -82,26 +66,9 @@ public class ThemeManager
         {
             return ColorTranslator.FromHtml(value);
         }
-        catch
+        catch (ArgumentException)
         {
             return Color.White;
         }
-    }
-
-    private string GetCacheFilePath(ThemeManifest theme)
-    {
-        var key = $"{theme.Name}|{theme.BackgroundUrl}";
-        var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(key));
-        var hash = Convert.ToHexString(hashBytes).ToLowerInvariant();
-
-        var extension = Path.GetExtension(
-            new Uri(theme.BackgroundUrl).AbsolutePath);
-
-        if (string.IsNullOrWhiteSpace(extension))
-            extension = ".png";
-
-        return Path.Combine(
-            ThemeCacheDirectory,
-            $"{theme.Name}_{hash}{extension}");
     }
 }

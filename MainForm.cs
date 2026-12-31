@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using TargetCS_Gaming.org.Helpers;
 using TargetCS_Gaming.org.Models;
 using TargetCS_Gaming.org.Services;
 
@@ -6,6 +6,10 @@ namespace TargetCS_Gaming.org;
 
 public partial class MainForm : Form
 {
+    private const string ManifestUrl = "https://dashboard.targetcs-gaming.org/app/manifest.json";
+    private const int MaxLogLines = 300;
+    private const int ServerStatusConcurrency = 4;
+
     private readonly GameDetector _detector = new();
     private readonly FileUpdater _fileUpdater = new();
     private readonly ManifestService _manifestService = new();
@@ -15,32 +19,29 @@ public partial class MainForm : Form
     private readonly StartupManager _startupManager = new();
     private readonly SettingsService _settingsService = new();
     private readonly SelfUpdateService _selfUpdateService = new();
+    private readonly UpdateCoordinator _coordinator;
 
     private UpdateManifest? _manifest;
     private AppSettings _settings = new();
 
+    // Row N of the server list always corresponds to _serverRows[N].
+    private List<ServerEntry> _serverRows = new();
+
     private string? _halfLifeRoot;
     private string? _cs16Root;
     private string? _czeroRoot;
-
-    private const string ManifestUrl =
-        "https://dashboard.targetcs-gaming.org/app/manifest.json";
-
-    private const string CurrentAppVersion =
-        "1.0.0";
+    private bool _busy;
 
     private readonly bool _silentMode;
     private readonly bool _startupMode;
     private readonly bool _exitAfterUpdate;
 
-    public MainForm(
-        bool silentMode = false,
-        bool startupMode = false,
-        bool exitAfterUpdate = false)
+    public MainForm(bool silentMode = false, bool startupMode = false, bool exitAfterUpdate = false)
     {
         _silentMode = silentMode;
         _startupMode = startupMode;
         _exitAfterUpdate = exitAfterUpdate;
+        _coordinator = new UpdateCoordinator(_fileUpdater, _favoriteManager);
 
         InitializeComponent();
         Shown += MainForm_Shown;
@@ -57,47 +58,56 @@ public partial class MainForm : Form
             Opacity = 0;
         }
 
-        await DetectGamesAsync();
+        DetectGames();
         await LoadManifestAsync();
         await ApplyThemeAsync();
-        await ApplyStartupSettingsAsync();
+        ApplyStartupSettings();
         await CheckSelfUpdateAsync();
         await RunSilentUpdateIfNeededAsync();
     }
 
-    private async Task DetectGamesAsync()
+    // ----- Game detection -------------------------------------------------
+
+    private void DetectGames()
     {
         SetStatus("Checking your game installation...");
 
-        _halfLifeRoot = _detector.DetectHalfLife();
-
-        if (_halfLifeRoot == null)
+        var halfLife = _detector.DetectHalfLife();
+        if (halfLife == null)
         {
+            ClearGameRoots();
             SetStatus("Game installation was not found automatically.");
-            lblCsStatus.Text = "CS 1.6: Not detected";
-            lblCzeroStatus.Text = "Condition Zero: Not detected";
             return;
         }
 
-        _cs16Root = Directory.Exists(Path.Combine(_halfLifeRoot, "cstrike"))
-            ? Path.Combine(_halfLifeRoot, "cstrike")
-            : null;
-
-        _czeroRoot = Directory.Exists(Path.Combine(_halfLifeRoot, "czero"))
-            ? Path.Combine(_halfLifeRoot, "czero")
-            : null;
-
-        lblCsStatus.Text = _cs16Root != null
-            ? "CS 1.6: Found"
-            : "CS 1.6: Not found";
-
-        lblCzeroStatus.Text = _czeroRoot != null
-            ? "Condition Zero: Found"
-            : "Condition Zero: Not found";
-
+        ApplyGameRoots(halfLife);
         SetStatus("Game check complete.");
-        await Task.CompletedTask;
     }
+
+    private void ApplyGameRoots(string halfLifeRoot)
+    {
+        _halfLifeRoot = halfLifeRoot;
+
+        var cs = Path.Combine(halfLifeRoot, "cstrike");
+        var czero = Path.Combine(halfLifeRoot, "czero");
+
+        _cs16Root = GameDetector.IsValidModFolder(cs) ? cs : null;
+        _czeroRoot = GameDetector.IsValidModFolder(czero) ? czero : null;
+
+        lblCsStatus.Text = _cs16Root != null ? "CS 1.6: Found" : "CS 1.6: Not found";
+        lblCzeroStatus.Text = _czeroRoot != null ? "Condition Zero: Found" : "Condition Zero: Not found";
+    }
+
+    private void ClearGameRoots()
+    {
+        _halfLifeRoot = null;
+        _cs16Root = null;
+        _czeroRoot = null;
+        lblCsStatus.Text = "CS 1.6: Not detected";
+        lblCzeroStatus.Text = "Condition Zero: Not detected";
+    }
+
+    // ----- Manifest, servers and status -----------------------------------
 
     private async Task LoadManifestAsync()
     {
@@ -106,10 +116,10 @@ public partial class MainForm : Form
             SetStatus("Loading community data...");
 
             _manifest = await _manifestService.DownloadAsync(ManifestUrl);
-
             PopulateServers();
 
             SetStatus("Community data loaded.");
+            _ = RefreshServerStatusAsync();
         }
         catch (Exception ex)
         {
@@ -123,13 +133,84 @@ public partial class MainForm : Form
         if (_manifest == null)
             return;
 
+        // Keep the user's unchecked servers unchecked across refreshes.
+        var previouslyUnchecked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < _serverRows.Count && i < clbServers.Items.Count; i++)
+        {
+            if (!clbServers.GetItemChecked(i))
+                previouslyUnchecked.Add(_serverRows[i].Address);
+        }
+
+        _serverRows = _manifest.Servers.ToList();
         clbServers.Items.Clear();
 
-        foreach (var server in _manifest.Servers)
+        foreach (var server in _serverRows)
+            clbServers.Items.Add(server.Name, !previouslyUnchecked.Contains(server.Address));
+    }
+
+    private List<ServerEntry> SelectedServers()
+    {
+        var result = new List<ServerEntry>();
+
+        for (var i = 0; i < clbServers.Items.Count && i < _serverRows.Count; i++)
         {
-            clbServers.Items.Add(server.Name, true);
+            if (clbServers.GetItemChecked(i))
+                result.Add(_serverRows[i]);
+        }
+
+        return result;
+    }
+
+    private async Task RefreshServerStatusAsync()
+    {
+        try
+        {
+            using var gate = new SemaphoreSlim(ServerStatusConcurrency);
+            var rows = _serverRows.ToList();
+            await Task.WhenAll(rows.Select(row => CheckServerAsync(row, gate)));
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"Server status check failed: {ex.Message}");
         }
     }
+
+    private async Task CheckServerAsync(ServerEntry row, SemaphoreSlim gate)
+    {
+        if (!Validation.TryParseServerAddress(row.Address, out var host, out var port))
+            return;
+
+        ServerStatus? status;
+        await gate.WaitAsync();
+        try
+        {
+            status = await ServerStatusService.QueryAsync(host, port, TimeSpan.FromSeconds(2));
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        // The list may have been reloaded while we waited; only update the row we queried.
+        var index = _serverRows.FindIndex(r => ReferenceEquals(r, row));
+        if (index < 0 || index >= clbServers.Items.Count)
+            return;
+
+        var text = status == null
+            ? "offline"
+            : $"{status.Players}/{status.MaxPlayers} players, {status.Map}";
+
+        SetItemLabel(index, $"{row.Name}   [{text}]");
+    }
+
+    private void SetItemLabel(int index, string text)
+    {
+        var wasChecked = clbServers.GetItemChecked(index);
+        clbServers.Items[index] = text;
+        clbServers.SetItemChecked(index, wasChecked);
+    }
+
+    // ----- Theme and startup ----------------------------------------------
 
     private async Task ApplyThemeAsync()
     {
@@ -138,18 +219,17 @@ public partial class MainForm : Form
 
         try
         {
-            var image = await _themeManager.GetThemeBackgroundAsync(
-                _manifest.Theme);
+            var image = await _themeManager.GetThemeBackgroundAsync(_manifest.Theme);
 
             if (image != null)
             {
+                var previous = BackgroundImage;
                 BackgroundImage = image;
                 BackgroundImageLayout = ImageLayout.Stretch;
+                previous?.Dispose();
             }
 
-            var accent = _themeManager.ParseAccentColor(
-                _manifest.Theme.AccentColor);
-
+            var accent = _themeManager.ParseAccentColor(_manifest.Theme.AccentColor);
             lblTitle.ForeColor = accent;
             btnAddServers.BackColor = accent;
             btnAddServers.ForeColor = Color.Black;
@@ -163,81 +243,104 @@ public partial class MainForm : Form
         }
     }
 
-    private async Task ApplyStartupSettingsAsync()
+    /// <summary>
+    /// The manifest can only suggest auto-start. The user is asked once, and their answer is kept locally.
+    /// </summary>
+    private void ApplyStartupSettings()
     {
-        if (_manifest?.Startup == null)
-            return;
-
         try
         {
-            if (_manifest.Startup.AutoStart)
+            var suggested = _manifest?.Startup.AutoStart == true;
+
+            if (suggested && !_settings.AutoStartPromptAnswered && !_silentMode && !_startupMode)
+            {
+                var answer = MessageBox.Show(
+                    "Start TargetCS-Gaming.org when Windows starts, so your server list stays up to date?",
+                    "TargetCS-Gaming.org",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+
+                _settings.AutoStartPromptAnswered = true;
+                _settings.AutoStartEnabled = answer == DialogResult.Yes;
+                _settingsService.Save(_settings);
+            }
+
+            // Until the user has answered, leave the Run entry alone: versions before this one
+            // may have set it, and a silent launch must not remove it before the user is asked.
+            if (!_settings.AutoStartPromptAnswered)
+                return;
+
+            if (_settings.AutoStartEnabled)
                 _startupManager.EnableStartup(Application.ExecutablePath);
             else
                 _startupManager.DisableStartup();
-
-            _settings.AutoStartEnabled = _manifest.Startup.AutoStart;
-            _settings.SilentMode = _manifest.Startup.SilentMode;
-            _settings.ExitAfterUpdate = _manifest.Startup.ExitAfterUpdate;
-            _settingsService.Save(_settings);
         }
         catch (Exception ex)
         {
             LogDetail($"Startup setting error: {ex.Message}");
         }
-
-        await Task.CompletedTask;
     }
+
+    // ----- App self-update ------------------------------------------------
 
     private async Task CheckSelfUpdateAsync()
     {
         try
         {
-            if (_manifest?.SelfUpdate == null)
+            var update = _manifest?.SelfUpdate;
+            if (update == null || !update.Enabled)
                 return;
 
-            if (!_manifest.SelfUpdate.Enabled)
+            if (!SelfUpdateService.IsNewVersionAvailable(AppInfo.VersionString, update.LatestVersion))
                 return;
 
-            if (!_selfUpdateService.IsNewVersionAvailable(
-                    CurrentAppVersion,
-                    _manifest.SelfUpdate.LatestVersion))
-            {
-                return;
-            }
-
-            SetStatus("A new app update is available.");
-
-            var downloaded = await _selfUpdateService.DownloadUpdateAsync(
-                _manifest.SelfUpdate.DownloadUrl);
-
-            if (string.IsNullOrWhiteSpace(downloaded))
+            if (string.Equals(_settings.DeclinedSelfUpdateVersion, update.LatestVersion, StringComparison.OrdinalIgnoreCase))
                 return;
 
-            _settings.LastSelfUpdateVersion =
-                _manifest.SelfUpdate.LatestVersion;
+            SetStatus("A new app version is available.");
 
-            _settingsService.Save(_settings);
+            var downloaded = await _selfUpdateService.DownloadUpdateAsync(update.DownloadUrl, update.Sha256);
 
             if (_silentMode)
             {
+                _settings.LastSelfUpdateVersion = update.LatestVersion;
+                _settingsService.Save(_settings);
                 _selfUpdateService.LaunchUpdaterAndExit(downloaded);
                 return;
             }
 
-            var result = MessageBox.Show(
-                "A new version of the app is available. Update now?",
+            var notes = string.IsNullOrWhiteSpace(update.ReleaseNotes)
+                ? string.Empty
+                : "\n\n" + Truncate(update.ReleaseNotes, 1000);
+
+            var answer = MessageBox.Show(
+                $"Version {update.LatestVersion} is available.{notes}\n\nUpdate now?",
                 "TargetCS-Gaming.org",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Information);
 
-            if (result == DialogResult.Yes)
+            if (answer == DialogResult.Yes)
+            {
+                _settings.LastSelfUpdateVersion = update.LatestVersion;
+                _settingsService.Save(_settings);
                 _selfUpdateService.LaunchUpdaterAndExit(downloaded);
+            }
+            else
+            {
+                _settings.DeclinedSelfUpdateVersion = update.LatestVersion;
+                _settingsService.Save(_settings);
+                FileOps.TryDelete(downloaded);
+                SetStatus("Update postponed.");
+            }
         }
         catch (Exception ex)
         {
             LogDetail($"Self-update error: {ex.Message}");
+            AppLog.Error("Self-update failed", ex);
         }
     }
+
+    // ----- Community update -----------------------------------------------
 
     private async Task RunSilentUpdateIfNeededAsync()
     {
@@ -247,10 +350,7 @@ public partial class MainForm : Form
         if (_manifest == null)
             return;
 
-        if (string.Equals(
-                _settings.LastManifestVersion,
-                _manifest.Version,
-                StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(_settings.LastManifestVersion, _manifest.Version, StringComparison.OrdinalIgnoreCase))
         {
             SetStatus("No new community update found.");
 
@@ -261,199 +361,159 @@ public partial class MainForm : Form
         }
 
         SetStatus("New community update found.");
-
-        await AddServersAsync(autoClose: true);
+        await RunUpdateAsync(interactive: false, closeWhenDone: true);
     }
 
     private async void btnAddServers_Click(object sender, EventArgs e)
     {
-        await AddServersAsync(autoClose: false);
+        await RunUpdateAsync(interactive: true, closeWhenDone: false);
     }
 
-    private async Task AddServersAsync(bool autoClose)
+    private async Task RunUpdateAsync(bool interactive, bool closeWhenDone)
     {
         if (_manifest == null)
         {
-            if (!autoClose)
+            if (interactive)
             {
-                MessageBox.Show(
-                    "Community data is not loaded yet.",
-                    "TargetCS-Gaming.org",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
+                MessageBox.Show("Community data is not loaded yet.", "TargetCS-Gaming.org",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
 
             return;
         }
 
-        btnAddServers.Enabled = false;
+        if (_busy)
+            return;
 
+        SetBusy(true);
         try
         {
-            var temporaryDirectory = Path.Combine(
-                Path.GetTempPath(),
-                "TargetCS-Gaming.org");
+            var browser = _halfLifeRoot == null ? null : _detector.FindServerBrowserFromHalfLife(_halfLifeRoot);
+            var plan = _coordinator.BuildPlan(_manifest, _cs16Root, _czeroRoot, browser, SelectedServers());
 
-            Directory.CreateDirectory(temporaryDirectory);
-
-            if (_cs16Root != null)
+            if (plan.IsEmpty)
             {
-                await UpdateGameMenuAsync(
-                    "CS 1.6",
-                    _cs16Root,
-                    _manifest.Cs16,
-                    temporaryDirectory);
-            }
+                SetStatus("Nothing to change.");
+                _settings.LastManifestVersion = _manifest.Version;
+                _settingsService.Save(_settings);
 
-            if (_czeroRoot != null)
-            {
-                await UpdateGameMenuAsync(
-                    "Condition Zero",
-                    _czeroRoot,
-                    _manifest.Czero,
-                    temporaryDirectory);
-            }
+                if (interactive)
+                {
+                    MessageBox.Show(plan.Summary(), "TargetCS-Gaming.org",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
 
-            UpdateFavorites();
+                if (closeWhenDone || _exitAfterUpdate)
+                    Close();
 
-            _settings.LastManifestVersion = _manifest.Version;
-            _settingsService.Save(_settings);
-
-            SetStatus("Everything is ready.");
-
-            if (autoClose || _exitAfterUpdate)
-            {
-                Close();
                 return;
             }
 
-            MessageBox.Show(
-                "Community content was installed successfully.",
-                "TargetCS-Gaming.org",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
+            if (interactive)
+            {
+                // Preview: nothing is written until the user confirms.
+                var answer = MessageBox.Show(
+                    $"These changes will be made:\n\n{plan.Summary()}\n\nContinue?",
+                    "TargetCS-Gaming.org",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+
+                if (answer != DialogResult.Yes)
+                {
+                    SetStatus("Update cancelled. Nothing was changed.");
+                    return;
+                }
+            }
+
+            SetStatus("Applying community content...");
+            var result = await _coordinator.ApplyAsync(plan, AppPaths.TempDirectory);
+
+            foreach (var error in result.Errors)
+            {
+                LogDetail(error);
+                AppLog.Warn(error);
+            }
+
+            if (result.Succeeded)
+            {
+                _settings.LastManifestVersion = _manifest.Version;
+                _settingsService.Save(_settings);
+            }
+
+            var summary = BuildResultSummary(result);
+            SetStatus(summary);
+
+            if (interactive)
+            {
+                MessageBox.Show(
+                    result.Succeeded ? summary : "The update could not be completed. See the activity log for details.",
+                    "TargetCS-Gaming.org",
+                    MessageBoxButtons.OK,
+                    result.Succeeded ? MessageBoxIcon.Information : MessageBoxIcon.Error);
+            }
+
+            if (closeWhenDone || _exitAfterUpdate)
+                Close();
         }
         catch (Exception ex)
         {
             SetStatus("Something went wrong.");
             LogDetail(ex.Message);
+            AppLog.Error("Community update failed", ex);
 
-            if (!autoClose && !_silentMode)
+            if (interactive)
             {
-                MessageBox.Show(
-                    "The update could not be completed.",
-                    "TargetCS-Gaming.org",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
+                MessageBox.Show("The update could not be completed.", "TargetCS-Gaming.org",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+
+            if (closeWhenDone || _exitAfterUpdate)
+                Close();
         }
         finally
         {
-            btnAddServers.Enabled = true;
+            SetBusy(false);
         }
     }
 
-    private async Task UpdateGameMenuAsync(
-        string gameName,
-        string gameRoot,
-        GameUpdate update,
-        string temporaryDirectory)
+    private static string BuildResultSummary(ApplyResult result)
     {
-        if (string.IsNullOrWhiteSpace(update.GameMenuUrl))
-            return;
+        if (!result.Succeeded)
+            return "Finished with errors.";
 
-        var target = Path.Combine(
-            gameRoot,
-            "resource",
-            "GameMenu.res");
+        if (result.ServersAdded == 0 && result.MenusUpdated.Count == 0)
+            return "Everything is already up to date.";
 
-        SetStatus($"Updating {gameName} menu...");
+        var parts = new List<string>();
+        if (result.MenusUpdated.Count > 0)
+            parts.Add($"menus updated: {string.Join(", ", result.MenusUpdated)}");
+        if (result.ServersAdded > 0)
+            parts.Add($"{result.ServersAdded} server(s) added");
 
-        var downloaded = await _fileUpdater.DownloadFileAsync(
-            update.GameMenuUrl,
-            temporaryDirectory);
-
-        if (File.Exists(target))
-            _fileUpdater.Backup(target);
-
-        _fileUpdater.Replace(downloaded, target);
+        return "Done: " + string.Join("; ", parts) + ".";
     }
 
-    private void UpdateFavorites()
+    // ----- Other buttons --------------------------------------------------
+
+    private async void btnRefresh_Click(object sender, EventArgs e)
     {
-        if (_manifest == null)
+        if (_busy)
             return;
 
-        if (_halfLifeRoot == null)
+        SetBusy(true);
+        try
         {
-            SetStatus("Game installation was not found.");
-            return;
+            _settings = _settingsService.Load();
+            DetectGames();
+            await LoadManifestAsync();
+            await ApplyThemeAsync();
+            ApplyStartupSettings();
+            await CheckSelfUpdateAsync();
         }
-
-        var browser = _detector.FindServerBrowserFromHalfLife(_halfLifeRoot);
-
-        if (browser == null)
+        finally
         {
-            SetStatus("Saved server list was not found.");
-            return;
+            SetBusy(false);
         }
-
-        var selected = new List<ServerEntry>();
-
-        for (var i = 0; i < clbServers.Items.Count; i++)
-        {
-            if (!clbServers.GetItemChecked(i))
-                continue;
-
-            if (i < _manifest.Servers.Count)
-                selected.Add(_manifest.Servers[i]);
-        }
-
-        if (selected.Count == 0)
-        {
-            SetStatus("No servers were selected.");
-            return;
-        }
-
-        SetStatus("Saving selected servers...");
-
-        _favoriteManager.Backup(browser);
-
-        var added = _favoriteManager.AddServers(browser, selected);
-
-        SetStatus($"{added} new server(s) were added.");
-    }
-
-    private async void btnFastDl_Click(object sender, EventArgs e)
-    {
-        if (_manifest?.FastDl == null)
-            return;
-
-        if (!_manifest.FastDl.Enabled ||
-            string.IsNullOrWhiteSpace(_manifest.FastDl.BaseUrl))
-        {
-            MessageBox.Show(
-                "FastDL is not available right now.",
-                "TargetCS-Gaming.org",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
-            return;
-        }
-
-        var reachable = await _fastDlService.IsReachableAsync(
-            _manifest.FastDl.BaseUrl);
-
-        if (!reachable)
-        {
-            MessageBox.Show(
-                "FastDL server is not reachable.",
-                "TargetCS-Gaming.org",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Warning);
-            return;
-        }
-
-        _fastDlService.OpenInBrowser(_manifest.FastDl.BaseUrl);
     }
 
     private void btnBrowse_Click(object sender, EventArgs e)
@@ -466,97 +526,77 @@ public partial class MainForm : Form
         if (dialog.ShowDialog() != DialogResult.OK)
             return;
 
-        _halfLifeRoot = dialog.SelectedPath;
-
-        var cs = Path.Combine(_halfLifeRoot, "cstrike");
-        var czero = Path.Combine(_halfLifeRoot, "czero");
-
-        _cs16Root = Directory.Exists(cs) ? cs : null;
-        _czeroRoot = Directory.Exists(czero) ? czero : null;
-
-        lblCsStatus.Text = _cs16Root != null
-            ? "CS 1.6: Found"
-            : "CS 1.6: Not found";
-
-        lblCzeroStatus.Text = _czeroRoot != null
-            ? "Condition Zero: Found"
-            : "Condition Zero: Not found";
-
+        ApplyGameRoots(dialog.SelectedPath);
         SetStatus("Game folder selected.");
     }
 
-    private void btnRestoreCs_Click(object sender, EventArgs e)
+    private async void btnFastDl_Click(object sender, EventArgs e)
+    {
+        if (_manifest?.FastDl == null)
+            return;
+
+        if (!_manifest.FastDl.Enabled || string.IsNullOrWhiteSpace(_manifest.FastDl.BaseUrl))
+        {
+            MessageBox.Show("FastDL is not available right now.", "TargetCS-Gaming.org",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var reachable = await _fastDlService.IsReachableAsync(_manifest.FastDl.BaseUrl);
+
+        if (!reachable)
+        {
+            MessageBox.Show("FastDL server is not reachable.", "TargetCS-Gaming.org",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        _fastDlService.OpenInBrowser(_manifest.FastDl.BaseUrl);
+    }
+
+    private void btnRestoreCs_Click(object sender, EventArgs e) => RestoreMenu("CS 1.6", _cs16Root, undo: false);
+
+    private void btnRestoreCzero_Click(object sender, EventArgs e) => RestoreMenu("Condition Zero", _czeroRoot, undo: false);
+
+    private void btnUndoCs_Click(object sender, EventArgs e) => RestoreMenu("CS 1.6", _cs16Root, undo: true);
+
+    private void btnUndoCzero_Click(object sender, EventArgs e) => RestoreMenu("Condition Zero", _czeroRoot, undo: true);
+
+    private void RestoreMenu(string gameName, string? gameRoot, bool undo)
     {
         try
         {
-            if (_cs16Root == null)
-                throw new Exception("CS 1.6 was not found.");
+            if (gameRoot == null)
+                throw new InvalidOperationException($"{gameName} was not found.");
 
-            var target = Path.Combine(
-                _cs16Root,
-                "resource",
-                "GameMenu.res");
+            var target = Path.Combine(gameRoot, "resource", "GameMenu.res");
 
-            _fileUpdater.Restore(target);
+            if (undo)
+                _fileUpdater.UndoLast(target);
+            else
+                _fileUpdater.Restore(target);
 
-            SetStatus("CS 1.6 menu restored.");
+            var message = undo
+                ? $"{gameName} menu went back to the previous version."
+                : $"{gameName} menu restored to the original.";
 
-            MessageBox.Show(
-                "CS 1.6 menu restored.",
-                "TargetCS-Gaming.org",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
+            SetStatus(message);
+            MessageBox.Show(message, "TargetCS-Gaming.org", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception ex)
         {
-            MessageBox.Show(
-                ex.Message,
-                "Restore failed",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error);
+            AppLog.Error($"Menu restore failed ({gameName})", ex);
+            MessageBox.Show(ex.Message, "Restore failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
-    private void btnRestoreCzero_Click(object sender, EventArgs e)
+    // ----- Helpers --------------------------------------------------------
+
+    private void SetBusy(bool busy)
     {
-        try
-        {
-            if (_czeroRoot == null)
-                throw new Exception("Condition Zero was not found.");
-
-            var target = Path.Combine(
-                _czeroRoot,
-                "resource",
-                "GameMenu.res");
-
-            _fileUpdater.Restore(target);
-
-            SetStatus("Condition Zero menu restored.");
-
-            MessageBox.Show(
-                "Condition Zero menu restored.",
-                "TargetCS-Gaming.org",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(
-                ex.Message,
-                "Restore failed",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error);
-        }
-    }
-
-    private async void btnRefresh_Click(object sender, EventArgs e)
-    {
-        _settings = _settingsService.Load();
-        await DetectGamesAsync();
-        await LoadManifestAsync();
-        await ApplyThemeAsync();
-        await ApplyStartupSettingsAsync();
-        await CheckSelfUpdateAsync();
+        _busy = busy;
+        btnAddServers.Enabled = !busy;
+        btnRefresh.Enabled = !busy;
     }
 
     private void SetStatus(string text)
@@ -568,7 +608,8 @@ public partial class MainForm : Form
         }
 
         lblStatus.Text = text;
-        txtLog.AppendText($"{text}{Environment.NewLine}");
+        AppendLog(text);
+        AppLog.Info(text);
     }
 
     private void LogDetail(string text)
@@ -579,6 +620,21 @@ public partial class MainForm : Form
             return;
         }
 
-        txtLog.AppendText($"Details: {text}{Environment.NewLine}");
+        AppendLog($"Details: {text}");
     }
+
+    private void AppendLog(string line)
+    {
+        txtLog.AppendText(line + Environment.NewLine);
+
+        var lines = txtLog.Lines;
+        if (lines.Length > MaxLogLines)
+            txtLog.Text = string.Join(Environment.NewLine, lines[^MaxLogLines..]) + Environment.NewLine;
+
+        txtLog.SelectionStart = txtLog.TextLength;
+        txtLog.ScrollToCaret();
+    }
+
+    private static string Truncate(string value, int max) =>
+        value.Length <= max ? value : value[..max] + "...";
 }

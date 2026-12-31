@@ -1,43 +1,34 @@
 using System.Text.Json;
+using TargetCS_Gaming.org.Helpers;
 using TargetCS_Gaming.org.Models;
 
 namespace TargetCS_Gaming.org.Services;
 
 public class ManifestService
 {
-    private readonly HttpClient _http;
+    private const long MaxManifestBytes = 1024 * 1024;
 
-    private readonly JsonSerializerOptions _options = new()
+    private static readonly JsonSerializerOptions Options = new()
     {
         PropertyNameCaseInsensitive = true
     };
 
-    public ManifestService()
+    public async Task<UpdateManifest> DownloadAsync(string url, CancellationToken cancellationToken = default)
     {
-        _http = new HttpClient
-        {
-            Timeout = TimeSpan.FromSeconds(30)
-        };
+        if (!UrlSafety.TryGetWebUrl(url, requireHttps: true, out var uri))
+            throw new InvalidDataException("The manifest URL must be HTTPS.");
 
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("TargetCS-Gaming.org/1.0");
-    }
+        using var cts = AppHttp.CreateTimeout(TimeSpan.FromSeconds(30), cancellationToken);
+        using var response = await AppHttp.Client.GetAsync(uri, cts.Token);
+        response.EnsureSuccessStatusCode();
 
-    public async Task<UpdateManifest> DownloadAsync(
-        string url,
-        CancellationToken cancellationToken = default)
-    {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-        {
-            throw new InvalidDataException("Invalid manifest URL.");
-        }
+        var bytes = await AppHttp.ReadCappedAsync(response.Content, MaxManifestBytes, cts.Token);
 
-        var json = await _http.GetStringAsync(uri, cancellationToken);
+        var manifest = JsonSerializer.Deserialize<UpdateManifest>(bytes, Options)
+            ?? throw new InvalidDataException("The update manifest is empty.");
 
-        var manifest = JsonSerializer.Deserialize<UpdateManifest>(json, _options);
-
-        if (manifest == null)
-            throw new InvalidDataException("The update manifest is invalid.");
+        foreach (var warning in ManifestValidator.Sanitize(manifest))
+            AppLog.Warn($"Manifest: {warning}");
 
         return manifest;
     }

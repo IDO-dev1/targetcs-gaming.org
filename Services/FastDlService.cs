@@ -1,36 +1,22 @@
+using System.Diagnostics;
+using TargetCS_Gaming.org.Helpers;
+
 namespace TargetCS_Gaming.org.Services;
 
 public class FastDlService
 {
-    private readonly HttpClient _http;
-
-    public FastDlService()
+    public async Task<bool> IsReachableAsync(string baseUrl, CancellationToken cancellationToken = default)
     {
-        _http = new HttpClient
-        {
-            Timeout = TimeSpan.FromSeconds(20)
-        };
-
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("TargetCS-Gaming.org/1.0");
-    }
-
-    public async Task<bool> IsReachableAsync(
-        string baseUrl,
-        CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(baseUrl))
+        if (!UrlSafety.TryGetWebUrl(baseUrl, requireHttps: true, out var uri))
             return false;
 
         try
         {
-            using var response = await _http.GetAsync(
-                baseUrl,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
-
+            using var cts = AppHttp.CreateTimeout(TimeSpan.FromSeconds(10), cancellationToken);
+            using var response = await AppHttp.Client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             return response.IsSuccessStatusCode;
         }
-        catch
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
         {
             return false;
         }
@@ -38,14 +24,13 @@ public class FastDlService
 
     public void OpenInBrowser(string url)
     {
-        if (string.IsNullOrWhiteSpace(url))
+        if (!UrlSafety.TryGetWebUrl(url, requireHttps: true, out var uri))
             return;
 
-        System.Diagnostics.Process.Start(
-            new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = url,
-                UseShellExecute = true
-            });
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = uri.AbsoluteUri,
+            UseShellExecute = true
+        });
     }
 }

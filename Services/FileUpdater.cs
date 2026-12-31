@@ -1,68 +1,53 @@
+using System.Text;
+using TargetCS_Gaming.org.Helpers;
+
 namespace TargetCS_Gaming.org.Services;
 
 public class FileUpdater
 {
-    private readonly HttpClient _http;
-
-    public FileUpdater()
+    /// <summary>Downloads a menu file into a temp folder. Nothing is written to the game folder here.</summary>
+    public async Task<string> DownloadFileAsync(string url, string temporaryDirectory, CancellationToken cancellationToken = default)
     {
-        _http = new HttpClient
-        {
-            Timeout = TimeSpan.FromMinutes(5)
-        };
+        if (!UrlSafety.TryGetWebUrl(url, requireHttps: true, out var uri))
+            throw new InvalidDataException("The game menu link must be an HTTPS address.");
 
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("TargetCS-Gaming.org/1.0");
-    }
-
-    public async Task<string> DownloadFileAsync(
-        string url,
-        string temporaryDirectory,
-        CancellationToken cancellationToken = default)
-    {
         Directory.CreateDirectory(temporaryDirectory);
 
-        var uri = new Uri(url);
-        var fileName = Path.GetFileName(uri.AbsolutePath);
+        var fileName = FileOps.SafeFileName(Path.GetFileName(uri.AbsolutePath), "GameMenu.res");
+        var destination = Path.Combine(temporaryDirectory, $"{Guid.NewGuid():N}_{fileName}");
 
-        if (string.IsNullOrWhiteSpace(fileName))
-            fileName = "GameMenu.res";
+        try
+        {
+            using var cts = AppHttp.CreateTimeout(TimeSpan.FromMinutes(2), cancellationToken);
+            using var response = await AppHttp.Client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            response.EnsureSuccessStatusCode();
 
-        var destination = Path.Combine(
-            temporaryDirectory,
-            $"{Guid.NewGuid():N}_{fileName}");
+            var bytes = await AppHttp.ReadCappedAsync(response.Content, ResFileValidator.MaxBytes, cts.Token);
 
-        using var response = await _http.GetAsync(
-            uri,
-            HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
+            if (!ResFileValidator.IsValidBytes(bytes))
+                throw new InvalidDataException("The downloaded game menu did not look valid, so it was not used.");
 
-        response.EnsureSuccessStatusCode();
-
-        await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
-        await using var output = File.Create(destination);
-
-        await input.CopyToAsync(output, cancellationToken);
-
-        return destination;
+            await File.WriteAllBytesAsync(destination, bytes, cts.Token);
+            return destination;
+        }
+        catch
+        {
+            FileOps.TryDelete(destination);
+            throw;
+        }
     }
 
+    /// <summary>Saves the original (once) and a snapshot of the current file before it is changed.</summary>
     public string Backup(string target)
     {
         if (!File.Exists(target))
             throw new FileNotFoundException("Target file does not exist.", target);
 
-        var backup = target + ".backup";
-
-        if (File.Exists(backup))
-        {
-            var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-            backup = $"{target}.backup_{timestamp}";
-        }
-
-        File.Copy(target, backup, false);
-        return backup;
+        BackupStore.EnsureStock(target);
+        return BackupStore.Snapshot(target);
     }
 
+    /// <summary>Replaces the target in one rename, so a failure never leaves it missing.</summary>
     public void Replace(string source, string target)
     {
         var directory = Path.GetDirectoryName(target);
@@ -70,27 +55,30 @@ public class FileUpdater
             Directory.CreateDirectory(directory);
 
         var tempTarget = target + ".tmp";
-
-        File.Copy(source, tempTarget, true);
-
-        if (File.Exists(target))
-            File.Delete(target);
-
-        File.Move(tempTarget, target);
+        File.Copy(source, tempTarget, overwrite: true);
+        File.Move(tempTarget, target, overwrite: true);
     }
 
+    /// <summary>Restores the original menu. The current version is snapshotted first, so this can be undone.</summary>
     public void Restore(string target)
     {
-        var directory = Path.GetDirectoryName(target) ?? ".";
-        var name = Path.GetFileName(target);
+        var stock = BackupStore.StockPath(target);
+        if (!File.Exists(stock))
+            throw new FileNotFoundException("No original copy was saved for this file yet.", stock);
 
-        var backups = Directory.GetFiles(directory, name + ".backup*")
-            .OrderByDescending(File.GetLastWriteTime)
-            .ToArray();
+        if (File.Exists(target))
+            BackupStore.Snapshot(target);
 
-        if (backups.Length == 0)
-            throw new FileNotFoundException("No backup was found.");
+        Replace(stock, target);
+    }
 
-        File.Copy(backups[0], target, true);
+    /// <summary>Goes back to the version before the most recent change, consuming that snapshot.</summary>
+    public void UndoLast(string target)
+    {
+        var latest = BackupStore.History(target).FirstOrDefault()
+            ?? throw new FileNotFoundException("There is no earlier version to go back to.", target);
+
+        Replace(latest, target);
+        FileOps.TryDelete(latest);
     }
 }

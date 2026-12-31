@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -10,7 +10,13 @@
     <AssemblyName>TargetCS-Gaming.org</AssemblyName>
     <RootNamespace>TargetCS_Gaming.org</RootNamespace>
 
+    <!-- Single source of truth for the app version (read at runtime by AppInfo). -->
+    <Version>1.0.0</Version>
+
     <ApplicationManifest>app.manifest</ApplicationManifest>
+
+    <!-- Tests and installer sources are built by their own projects / CI steps. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**;installer/**</DefaultItemExcludes>
   </PropertyGroup>
 
 </Project>

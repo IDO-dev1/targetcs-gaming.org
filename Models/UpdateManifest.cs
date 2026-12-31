@@ -8,11 +8,8 @@ public class UpdateManifest
     public List<ServerEntry> Servers { get; set; } = new();
     public ThemeManifest Theme { get; set; } = new();
     public FastDlManifest FastDl { get; set; } = new();
+
+    /// <summary>Advisory only: the app asks the user before enabling auto-start.</summary>
     public StartupOptions Startup { get; set; } = new();
     public SelfUpdateManifest SelfUpdate { get; set; } = new();
-}
-
-public class GameUpdate
-{
-    public string GameMenuUrl { get; set; } = "";
 }

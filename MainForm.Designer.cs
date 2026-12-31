@@ -22,6 +22,8 @@ partial class MainForm
     private Button btnRefresh = null!;
     private Button btnRestoreCs = null!;
     private Button btnRestoreCzero = null!;
+    private Button btnUndoCs = null!;
+    private Button btnUndoCzero = null!;
     private Button btnFastDl = null!;
 
     protected override void Dispose(bool disposing)
@@ -55,6 +57,8 @@ partial class MainForm
         btnRefresh = new Button();
         btnRestoreCs = new Button();
         btnRestoreCzero = new Button();
+        btnUndoCs = new Button();
+        btnUndoCzero = new Button();
         btnFastDl = new Button();
 
         SuspendLayout();
@@ -122,12 +126,12 @@ partial class MainForm
         lblServers.Text = "Community Servers";
 
         clbServers.Location = new Point(24, 55);
-        clbServers.Size = new Size(900, 220);
+        clbServers.Size = new Size(900, 200);
         clbServers.BackColor = Color.FromArgb(28, 28, 38);
         clbServers.ForeColor = Color.White;
         clbServers.BorderStyle = BorderStyle.FixedSingle;
 
-        btnAddServers.Location = new Point(24, 300);
+        btnAddServers.Location = new Point(24, 270);
         btnAddServers.Size = new Size(280, 56);
         btnAddServers.Font = new Font("Segoe UI", 12F, FontStyle.Bold);
         btnAddServers.Text = "ADD SERVERS";
@@ -136,7 +140,7 @@ partial class MainForm
         btnAddServers.FlatStyle = FlatStyle.Flat;
         btnAddServers.Click += btnAddServers_Click;
 
-        btnFastDl.Location = new Point(324, 300);
+        btnFastDl.Location = new Point(324, 270);
         btnFastDl.Size = new Size(180, 56);
         btnFastDl.Text = "Open FastDL";
         btnFastDl.BackColor = Color.FromArgb(45, 45, 60);
@@ -144,7 +148,7 @@ partial class MainForm
         btnFastDl.FlatStyle = FlatStyle.Flat;
         btnFastDl.Click += btnFastDl_Click;
 
-        btnRestoreCs.Location = new Point(524, 300);
+        btnRestoreCs.Location = new Point(524, 270);
         btnRestoreCs.Size = new Size(180, 56);
         btnRestoreCs.Text = "Restore CS 1.6";
         btnRestoreCs.BackColor = Color.FromArgb(45, 45, 60);
@@ -152,7 +156,7 @@ partial class MainForm
         btnRestoreCs.FlatStyle = FlatStyle.Flat;
         btnRestoreCs.Click += btnRestoreCs_Click;
 
-        btnRestoreCzero.Location = new Point(724, 300);
+        btnRestoreCzero.Location = new Point(724, 270);
         btnRestoreCzero.Size = new Size(180, 56);
         btnRestoreCzero.Text = "Restore CZ";
         btnRestoreCzero.BackColor = Color.FromArgb(45, 45, 60);
@@ -160,14 +164,30 @@ partial class MainForm
         btnRestoreCzero.FlatStyle = FlatStyle.Flat;
         btnRestoreCzero.Click += btnRestoreCzero_Click;
 
+        btnUndoCs.Location = new Point(524, 336);
+        btnUndoCs.Size = new Size(180, 40);
+        btnUndoCs.Text = "Undo CS 1.6 update";
+        btnUndoCs.BackColor = Color.FromArgb(30, 30, 40);
+        btnUndoCs.ForeColor = Color.Gainsboro;
+        btnUndoCs.FlatStyle = FlatStyle.Flat;
+        btnUndoCs.Click += btnUndoCs_Click;
+
+        btnUndoCzero.Location = new Point(724, 336);
+        btnUndoCzero.Size = new Size(180, 40);
+        btnUndoCzero.Text = "Undo CZ update";
+        btnUndoCzero.BackColor = Color.FromArgb(30, 30, 40);
+        btnUndoCzero.ForeColor = Color.Gainsboro;
+        btnUndoCzero.FlatStyle = FlatStyle.Flat;
+        btnUndoCzero.Click += btnUndoCzero_Click;
+
         lblActivity.AutoSize = true;
         lblActivity.Font = new Font("Segoe UI", 11F, FontStyle.Bold);
         lblActivity.ForeColor = Color.WhiteSmoke;
-        lblActivity.Location = new Point(24, 380);
+        lblActivity.Location = new Point(24, 390);
         lblActivity.Text = "Activity";
 
-        txtLog.Location = new Point(24, 415);
-        txtLog.Size = new Size(900, 130);
+        txtLog.Location = new Point(24, 425);
+        txtLog.Size = new Size(900, 80);
         txtLog.Multiline = true;
         txtLog.ReadOnly = true;
         txtLog.ScrollBars = ScrollBars.Vertical;
@@ -181,6 +201,8 @@ partial class MainForm
         mainPanel.Controls.Add(btnFastDl);
         mainPanel.Controls.Add(btnRestoreCs);
         mainPanel.Controls.Add(btnRestoreCzero);
+        mainPanel.Controls.Add(btnUndoCs);
+        mainPanel.Controls.Add(btnUndoCzero);
         mainPanel.Controls.Add(lblActivity);
         mainPanel.Controls.Add(txtLog);
 

@@ -5,42 +5,30 @@ namespace TargetCS_Gaming.org.Services;
 
 public class SettingsService
 {
-    private static readonly string SettingsDirectory =
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TargetCS-Gaming.org");
-
-    private static readonly string SettingsPath =
-        Path.Combine(SettingsDirectory, "settings.json");
-
-    private readonly JsonSerializerOptions _options = new()
-    {
-        WriteIndented = true
-    };
+    private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
     public AppSettings Load()
     {
         try
         {
-            if (!File.Exists(SettingsPath))
+            if (!File.Exists(AppPaths.SettingsFile))
                 return new AppSettings();
 
-            var json = File.ReadAllText(SettingsPath);
-            var settings = JsonSerializer.Deserialize<AppSettings>(json);
-
-            return settings ?? new AppSettings();
+            return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(AppPaths.SettingsFile)) ?? new AppSettings();
         }
-        catch
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
+            AppLog.Warn($"Settings could not be read, using defaults: {ex.Message}");
             return new AppSettings();
         }
     }
 
     public void Save(AppSettings settings)
     {
-        Directory.CreateDirectory(SettingsDirectory);
+        Directory.CreateDirectory(AppPaths.DataDirectory);
 
-        var json = JsonSerializer.Serialize(settings, _options);
-        File.WriteAllText(SettingsPath, json);
+        var temp = AppPaths.SettingsFile + ".tmp";
+        File.WriteAllText(temp, JsonSerializer.Serialize(settings, Options));
+        File.Move(temp, AppPaths.SettingsFile, overwrite: true);
     }
 }
